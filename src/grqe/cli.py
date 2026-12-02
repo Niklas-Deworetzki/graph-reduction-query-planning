@@ -19,10 +19,17 @@ def warn(msg: str):
 
 def run_encode(corpus_dir: Path, corpus_name: str, args: argparse.Namespace) -> bool:
     columns = list(args.columns)
-    spans = {}
-    for span_definition in args.span:
-        span, *attributes = span_definition
-        spans[span] = set(attributes)
+    if args.all_spans:
+        spans = None
+        if args.span:
+            warn('Spans to encode were specified but also discovery and encoding of all spans '
+                 'has been requested. Your specification of spans will be ignored.')
+
+    else:
+        spans = {}
+        for span_definition in args.span:
+            span, *attributes = span_definition
+            spans[span] = set(attributes)
 
     files = [Path(file) for file in args.files]
 
@@ -46,6 +53,35 @@ def run_encode(corpus_dir: Path, corpus_name: str, args: argparse.Namespace) -> 
         spans,
         files
     )
+
+    default_attribute = args.default_attribute or columns[0]
+
+    with Corpus(corpus_name, corpus_dir).lock() as corpus:
+        if args.all_spans:
+            print('Summary of encoded spans and annotations:')
+            for span_name, span_dir in corpus.spans().items():
+                annotations = ' '.join(sorted(span_dir.annotations())) or '<no annotations>'
+                print(f'- {span_name} ({span_dir.count}): {annotations}')
+
+        if args.no_default_span:
+            default_span = None
+        elif span := args.default_span:
+            default_span = span
+        else:
+            tiling_spans = [
+                name
+                for name, definition in corpus.spans().items()
+                if len(definition.insides) == len(corpus)
+            ]
+            if not tiling_spans:
+                warn('No default span could be inferred '
+                     'because there is no span covering the entire corpus.')
+                default_span = None
+            else:
+                default_span = max(tiling_spans, key=lambda name: corpus.span(name).count)
+                print(f'Automatically detected default span: {default_span}')
+
+    corpus.base.persist_defaults(default_span=default_span, default_attribute=default_attribute)
     return True
 
 
@@ -177,10 +213,6 @@ class IndexesToBuild:
 
 
 def run_index(corpus_dir: Path, corpus_name: str, args: argparse.Namespace) -> bool:
-    if not corpus_dir.exists() or not corpus_dir.is_dir():
-        warn(f'Corpus dir does not exist. Encode corpus first: {corpus_dir}')
-        return False
-
     with Corpus(corpus_name, corpus_dir).lock() as corpus:
         indexes_to_build = IndexesToBuild.from_args(corpus, args)
         if indexes_to_build.configuration_is_invalid:
@@ -212,6 +244,16 @@ def run_index(corpus_dir: Path, corpus_name: str, args: argparse.Namespace) -> b
     return True
 
 
+def run_configure(corpus_dir: Path, corpus_name: str, args: argparse.Namespace) -> bool:
+    with Corpus(corpus_name, corpus_dir).lock() as corpus:
+        corpus.base.persist_defaults(
+            default_span=args.default_span,
+            default_attribute=args.default_attribute,
+        )
+    print('Corpus configuration has been updated!')
+    return True
+
+
 def main():
     parser = make_parser()
     args = parser.parse_args()
@@ -219,6 +261,7 @@ def main():
     commands: dict[str, Callable[[Path, str, argparse.Namespace], bool]] = {
         'encode': run_encode,
         'index': run_index,
+        'configure': run_configure,
     }
     corpus_dir = Path(args.corpus_dir)
     corpus_name = args.corpus
@@ -249,7 +292,12 @@ def make_parser() -> argparse.ArgumentParser:
         help='Create indexes for a corpus.',
         description='Creates indexes for an encoded corpus. Requires the corpus to be encoded first.',
     )
-    for common_argument_parser in (encoder, indexer):
+    configurer = subparsers.add_parser(
+        'configure',
+        help='Configure a corpus.',
+        description='Allows changing corpus metadata.',
+    )
+    for common_argument_parser in (encoder, indexer, configurer):
         common_argument_parser.add_argument(
             'corpus',
             type=str,
@@ -283,6 +331,34 @@ def make_parser() -> argparse.ArgumentParser:
         help='Spans to extract from the .VRT file and their extracted attributes. '
              'Each invocation of this attribute specifies one span name followed by all attributes to extract.'
     )
+    encoder.add_argument(
+        '--all-spans', '-S',
+        action='store_true',
+        help='Automatically discover all spans declared in the input file and encode them all with all attributes.'
+    )
+    encoder.add_argument(
+        '--default-span',
+        nargs='?',
+        metavar='SPAN',
+        type=str,
+        help='A span identifier to which searches are restricted to by default. '
+             'If omitted and --no-default-span is not provided, the most commonly appearing span '
+             'that covers the entire corpus will be used.'
+    )
+    encoder.add_argument(
+        '--no-default-span',
+        action='store_true',
+        help='Do not set a default span for searches.',
+    )
+    encoder.add_argument(
+        '--default-attribute',
+        nargs='?',
+        metavar='ATTRIBUTE',
+        type=str,
+        help='The default attribute used to visualize results. This is the attribute queried '
+             'when using quotes in a query. If omitted, the first attribute will be used.'
+    )
+
     encoder.add_argument(
         'files',
         nargs='*',
@@ -358,6 +434,22 @@ def make_parser() -> argparse.ArgumentParser:
         action='store_true',
         default=False,
         help='Create index files even if they already exist.',
+    )
+
+    # Configurer arguments
+    configurer.add_argument(
+        '--default-span', '-s',
+        type=str,
+        nargs='?',
+        metavar='SPAN',
+        help='Set the default span to which results are limited to.'
+    )
+    configurer.add_argument(
+        '--default-attribute', '-a',
+        type=str,
+        nargs='?',
+        metavar='ATTRIBUTE',
+        help='Set the default attribute that is displayed for results and searchable with quoted strings.'
     )
 
     return parser

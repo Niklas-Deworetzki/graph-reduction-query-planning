@@ -56,7 +56,6 @@ class IntArray(OnDisk, Array[int]):
     _array: memoryview
 
     def __init__(self, path: Path):
-        # TODO: Replace with BitMap, maybe?
         with open(IntArray.getconfigpath(path)) as configfile:
             config = json.load(configfile)
         assert config['byteorder'] == sys.byteorder, f'Byte order "{config['byteorder']}" is not supported.'
@@ -287,88 +286,3 @@ class IntBytesMap(OnDisk):
     @staticmethod
     def getpaths(path: Path) -> tuple[Path, Path]:
         return add_suffix(path, '.keys'), add_suffix(path, '.values')
-
-
-class RangeArray(OnDisk, Array[tuple[int, int]], ABC):
-
-    @classmethod
-    @abstractmethod
-    def build(cls, path: Path, ranges: Iterable[tuple[int, int]]) -> int:
-        ...
-
-
-class SparseRangeArray(RangeArray):
-    _starts: IntArray
-    _lengths: IntArray
-
-    def __init__(self, path: Path):
-        startspath, lengthspath = SparseRangeArray.getpaths(path)
-        self._starts = IntArray(startspath)
-        self._lengths = IntArray(lengthspath)
-
-    def __len__(self):
-        return self._starts.__len__()
-
-    @override
-    def __getitem__(self, key: int) -> tuple[int, int]:
-        start = self._starts[key]
-        length = self._lengths[key]
-        return start, start + length
-
-    @override
-    def __iter__(self) -> Iterator[tuple[int, int]]:
-        for i in range(len(self)):
-            yield self[i]
-
-    def close(self) -> None:
-        self._starts.close()
-        self._lengths.close()
-
-    @classmethod
-    @override
-    def build(cls, path: Path, ranges: Iterable[tuple[int, int]]) -> int:
-        startspath, lengthspath = SparseRangeArray.getpaths(path)
-
-        starts, lengths = [], []
-        for start, end in ranges:
-            starts.append(start)
-            lengths.append(end - start)
-
-        IntArray.build(startspath, starts)
-        return IntArray.build(lengthspath, lengths)
-
-    @staticmethod
-    def getpaths(path: Path) -> tuple[Path, Path]:
-        return add_suffix(path, '.starts'), add_suffix(path, '.lengths')
-
-
-class TilingRangeArray(RangeArray):
-    _starts: IntArray
-
-    def __init__(self, path: Path):
-        self._starts = IntArray(path)
-
-    def __len__(self) -> int:
-        return len(self._starts) - 1
-
-    def __getitem__(self, index: int) -> tuple[int, int]:
-        start = self._starts[index]
-        next_start = self._starts[index + 1]
-        return start, next_start
-
-    def __iter__(self) -> Iterator[tuple[int, int]]:
-        for i in range(len(self)):
-            yield self[i]
-
-    def close(self) -> None:
-        self._starts.close()
-
-    @classmethod
-    @override
-    def build(cls, path: Path, ranges: Iterable[tuple[int, int]]) -> int:
-        starts = []
-        for start, end in ranges:
-            starts.append(start)
-        starts.append(end if starts else 0) # pylint: disable=undefined-loop-variable
-
-        return IntArray.build(path, starts) - 1

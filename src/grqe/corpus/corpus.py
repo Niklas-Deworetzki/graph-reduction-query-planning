@@ -2,12 +2,13 @@ import json
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, suppress
-from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar, Generator, Iterable, Literal, Optional, Self, override
+from typing import Generator, Iterable, Literal, Optional, Self, override
+
+from pyroaring import BitMap
 
 from grqe.corpus.build_index import build_binary_index, build_unary_index
-from grqe.corpus.disk import IntArray, RangeArray, SparseRangeArray, SymbolCollection, TilingRangeArray
+from grqe.corpus.disk import IntArray, SymbolCollection
 from grqe.corpus.frequencies import Frequencies, build_frequency_file
 from grqe.corpus.index import BinaryIndex, Index, UnaryIndex
 from grqe.type_definitions import BinarySignature, Feature, IndexSignature, Symbol, UnarySignature
@@ -139,11 +140,21 @@ class CorpusDir(DirNode):
     spans: SpansDir
     indexes: IndexDir
 
+    default_span: Optional[str]
+    default_attribute: Optional[str]
+
     def __init__(self, corpus: Corpus, base_dir: Path):
         super().__init__(base_dir)
         self.tokens = TokensDir(self.path / 'tokens')
         self.spans = SpansDir(self.path / 'spans')
         self.indexes = IndexDir(corpus, self.path / 'indexes')
+
+        self._update_from_metadata()
+
+    def _update_from_metadata(self):
+        metadata = self.load_metadata()
+        self.default_span = metadata.get('default_span')
+        self.default_attribute = metadata.get('default_attribute')
 
     @override
     def acquire(self):
@@ -151,11 +162,20 @@ class CorpusDir(DirNode):
         self.spans.acquire()
         self.indexes.acquire()
 
+        self._update_from_metadata()
+
     @override
     def release(self):
         self.tokens.release()
         self.spans.release()
         self.indexes.release()
+
+    def persist_defaults(self, default_span: Optional[str] = None, default_attribute: Optional[str] = None):
+        metadata = self.load_metadata()
+        self.default_span = default_span or metadata.get('default_span')
+        self.default_attribute = default_attribute or metadata.get('default_attribute')
+
+        self.save_metadata(default_span=default_span, default_attribute=default_attribute)
 
 
 class AnnotationsDir(DirNode):
@@ -288,32 +308,26 @@ class TokensDir(DirNode):
         return self.managed_annotations[name]
 
 
-class SpanType(StrEnum):
-    TILING = 'tiling'
-    SPARSE = 'sparse'
-
-
 class SpanDir(DirNode):
     """One encoded span. Has metadata attached and annotations as children."""
-    ranges_path: Path
+    insides_path: Path
+    beginnings_path: Path
+    ends_path: Path
+
+    insides: BitMap
+    beginnings: BitMap
+    ends: BitMap
 
     count: int
-    ranges: RangeArray
-
     managed_annotations: dict[str, AnnotationsDir]
-
-    RANGES_CONSTRUCTORS: ClassVar[dict[SpanType, type[RangeArray]]] = {
-        SpanType.TILING: TilingRangeArray,
-        SpanType.SPARSE: SparseRangeArray,
-    }
 
     def __init__(self, path: Path):
         super().__init__(path)
-        self.ranges_path = self.path / 'ranges'
+        self.insides_path = self.path / 'i.bin'
+        self.beginnings_path = self.path / 'b.bin'
+        self.ends_path = self.path / 'e.bin'
 
         self.count = self.load_metadata().get('count')
-        self.ranges = None
-
         self.managed_annotations = {
             p.name: AnnotationsDir(p, self.count)
             for p in self.path.iterdir()
@@ -322,26 +336,45 @@ class SpanDir(DirNode):
 
     @override
     def acquire(self):
-        for annotation in self.managed_annotations.values(): annotation.acquire()
+        self.beginnings = SpanDir._read_bitmap(self.beginnings_path)
+        self.ends = SpanDir._read_bitmap(self.ends_path)
+        self.insides = SpanDir._read_bitmap(self.insides_path)
 
-        span_type = self.load_metadata()['type']
-        self.ranges = self.RANGES_CONSTRUCTORS[SpanType(span_type)](self.ranges_path)
+        for annotation in self.managed_annotations.values(): annotation.acquire()
 
     @override
     def release(self):
         for annotation in self.managed_annotations.values(): annotation.release()
 
-        self.ranges.close()
-        self.ranges = None
+        del self.beginnings
+        del self.ends
+        del self.insides
 
-    def persist_ranges(self, ranges: Iterable[tuple[int, int]], is_tiling: bool):
-        if is_tiling:
-            span_type = SpanType.TILING
-        else:
-            span_type = SpanType.SPARSE
+    def persist_ranges(self, beginnings: BitMap, ends: BitMap):
+        self.beginnings = BitMap(beginnings)
+        self.ends = BitMap(ends)
 
-        self.count = self.RANGES_CONSTRUCTORS[span_type].build(self.ranges_path, ranges)
-        self.save_metadata(count=self.count, type=span_type.value)
+        insides = BitMap()
+        count = 0
+        for first, last in zip(self.beginnings, self.ends):
+            insides.add_range(first, last)
+            count += 1
+        self.insides = insides
+        self.count = count
+
+        SpanDir._write_bitmap(self.beginnings_path, self.beginnings)
+        SpanDir._write_bitmap(self.ends_path, self.ends)
+        SpanDir._write_bitmap(self.insides_path, self.insides)
+
+        self.save_metadata(count=self.count)
+
+    @staticmethod
+    def _write_bitmap(path: Path, bitmap: BitMap):
+        with path.open('wb') as f: f.write(bitmap.serialize())
+
+    @staticmethod
+    def _read_bitmap(path: Path) -> BitMap:
+        with path.open('rb') as f: return BitMap.deserialize(f.read())
 
     def annotations(self) -> dict[str, AnnotationsDir]:
         return self.managed_annotations

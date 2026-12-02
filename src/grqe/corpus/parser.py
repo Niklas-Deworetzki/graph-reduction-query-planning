@@ -1,8 +1,10 @@
 import html
 import re
+from collections import defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, ClassVar, Iterable
+from typing import Any, Callable, ClassVar, Iterable, Optional
 
 from grqe.util import get_linecount, progress, tree_files
 
@@ -39,14 +41,34 @@ class VrtParser:
     spans: dict[str, set[str]]
     files: list[tuple[Path, int]]
 
-    def __init__(self, columns: list[str], spans: dict[str, set[str]], files: Iterable[Path]):
+    def __init__(self, columns: list[str]):
         self.columns = columns
-        self.spans = spans
+        self.spans = {}
+        self.files = []
 
-        self.files = [
-            (file, get_linecount(file))
-            for file in tree_files(files, {'.vrt'})
-        ]
+    def prepare(self, files: Iterable[Path], spans: Optional[dict[str, set[str]]] = None) -> dict[str, set[str]]:
+        all_files = tree_files(files, {'.vrt'})
+
+        if spans is not None:
+            self.spans = spans
+            self.files = [(file, get_linecount(file)) for file in all_files]
+        else:
+
+            discovered_spans = defaultdict(set)
+            for file in all_files:
+                lineno = 0
+                with suppress(IOError), open(file) as f:
+                    for line in f:
+                        lineno += 1
+
+                        if line[0] == '<' and line[1] not in '!?/':
+                            span_name, attributes = extract_opening_tag(line)
+                            discovered_spans[span_name].update(attributes.keys())
+                self.files.append((file, lineno))
+
+            self.spans.update(discovered_spans)
+
+        return self.spans
 
     def process(self, callback: CorpusHandler) -> int:
         token_count = 0
@@ -54,51 +76,79 @@ class VrtParser:
             token_count += self._parse_vrt(file, line_count, token_count, callback)
         return token_count
 
+    def _report_inconsistency(self, file: Path, lineno: Optional[int], msg: str, *args: Any):
+        if lineno is None:
+            print(f'{file}: {msg % args}')
+        else:
+            print(f'{file}, line {lineno}: {msg % args}')
+
     def _parse_vrt(self, file: Path, line_count: int, token_count: int, callback: CorpusHandler) -> int:
         open_spans: list[str] = []
         open_span_data: list[tuple[int, dict[str, bytes]]] = []
 
-        with file.open('r') as f:
-            lines = progress(f, file.name, unit=' lines', unit_scale=True, total=line_count)
-            for content in lines:
-                if content.isspace():
-                    continue
+        lineno = 0
+        expected_column_count = len(self.columns)
+        try:
+            with file.open('r') as f:
+                lines = progress(f, file.name, unit=' lines', unit_scale=True, total=line_count)
+                for lineno, content in enumerate(lines, start=1):
+                    if content.isspace():
+                        continue
 
-                if content.startswith('<'):
                     closing_bracket = content.rfind('>')
-                    match content[1]:
-                        case '!':  # <!-- xml comment -->
-                            continue
-                        case '?':  # <?xml processing instruction>
-                            continue
+                    if content.startswith('<') and closing_bracket >= 0:
+                        match content[1]:
+                            case '!':  # <!-- xml comment -->
+                                continue
+                            case '?':  # <?xml processing instruction>
+                                continue
 
-                        case '/':  # </SPAN>
-                            span_name = content[2:closing_bracket].strip()
-                            if open_spans[-1] != span_name:
-                                continue  # End of a region not indexed.
+                            case '/':  # </SPAN>
+                                span_name = content[2:closing_bracket].strip()
+                                if open_spans[-1] != span_name:
+                                    continue  # End of a region not indexed.
 
-                            open_spans.pop()
-                            start, attributes = open_span_data.pop()
+                                open_spans.pop()
+                                start, attributes = open_span_data.pop()
+                                if span_name in open_spans:
+                                    self._report_inconsistency(
+                                        file,
+                                        lineno,
+                                        'End of nested region %s. Nested regions are skipped.',
+                                        span_name
+                                    )
+                                    continue  #
 
-                            extracted_attributes = {
-                                key: attributes.get(key, VrtParser.NO_VALUE)
-                                for key in self.spans[span_name]
-                            }
-                            callback.on_span(span_name, start, token_count, extracted_attributes)
+                                extracted_attributes = {
+                                    key: attributes.get(key, VrtParser.NO_VALUE)
+                                    for key in self.spans[span_name]
+                                }
+                                callback.on_span(span_name, start, token_count, extracted_attributes)
 
-                        case _:
-                            span_name, attributes = extract_opening_tag(content)
+                            case _:
+                                span_name, attributes = extract_opening_tag(content)
 
-                            if span_name in self.spans:
-                                open_spans.append(span_name)
-                                open_span_data.append((token_count, attributes))
+                                if span_name in self.spans:
+                                    open_spans.append(span_name)
+                                    open_span_data.append((token_count, attributes))
 
-                else:
-                    column_values = html.unescape(content.rstrip('\n\r')).split('\t')
-                    attributes = {
-                        column: value.encode()
-                        for column, value in zip(self.columns, column_values)
-                    }
-                    callback.on_token(token_count, attributes)
-                    token_count += 1
+                    else:
+                        column_values = html.unescape(content.rstrip('\n\r')).split('\t')
+                        if len(column_values) != expected_column_count:
+                            self._report_inconsistency(
+                                file,
+                                lineno,
+                                'Fewer columns than expected. Some values will be undefined for token %d',
+                                token_count,
+                            )
+                            column_values += [''] * (expected_column_count - len(column_values))
+
+                        attributes = {
+                            column: value.encode()
+                            for column, value in zip(self.columns, column_values)
+                        }
+                        callback.on_token(token_count, attributes)
+                        token_count += 1
+        except Exception as e:
+            raise ValueError(f'{file}, line {lineno}: {e}') from e
         return token_count
