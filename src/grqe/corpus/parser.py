@@ -100,8 +100,7 @@ class VrtParser:
                     if content.isspace():
                         continue
 
-                    closing_bracket = content.rfind('>')
-                    if content.startswith('<') and closing_bracket >= 0:
+                    if content.startswith('<') and (closing_bracket := content.rfind('>')) >= 0:
                         match content[1]:
                             case '!':  # <!-- xml comment -->
                                 continue
