@@ -73,7 +73,7 @@ class VrtParser:
     def process(self, callback: CorpusHandler) -> int:
         token_count = 0
         for file, line_count in self.files:
-            token_count += self._parse_vrt(file, line_count, token_count, callback)
+            token_count = self._parse_vrt(file, line_count, token_count, callback)
         return token_count
 
     def _report_inconsistency(self, file: Path, lineno: Optional[int], msg: str, *args: Any):
