@@ -57,6 +57,17 @@ def transaction(*files: Path):
         raise e
 
 
+def static_vars(**kwargs):
+    """Define function-scoped static variables."""
+
+    def decorate(func):
+        for k, v in kwargs.items():
+            setattr(func, k, v)
+        return func
+
+    return decorate
+
+
 def binsearch_lookup[C: SupportsRichComparison](start: int, end: int, key: C, lookup: Callable[[int], C]) -> bool:
     return -1 != binsearch(start, end, key, lookup, error=False)
 

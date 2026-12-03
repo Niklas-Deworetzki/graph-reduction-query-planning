@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Iterable, Optional
 
-from grqe.util import get_linecount, progress, tree_files
+from grqe.util import get_linecount, progress, static_vars, tree_files
 
 XML_NAME_START_CHAR = r'[_:a-zA-Z\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD]'
 XML_NAME_CHAR = fr'(?:{XML_NAME_START_CHAR}|[\-.0-9\u00B7\u0300-\u036F\u203F-\u2040])'
@@ -76,7 +76,12 @@ class VrtParser:
             token_count = self._parse_vrt(file, line_count, token_count, callback)
         return token_count
 
+    @static_vars(reported=set())
     def _report_inconsistency(self, file: Path, lineno: Optional[int], msg: str, *args: Any):
+        message = msg % args
+        if message in self._report_inconsistency.reported:
+            return  # Only report the same message once.
+        self._report_inconsistency.reported.add(message)
         if lineno is None:
             print(f'{file}: {msg % args}')
         else:
@@ -124,9 +129,9 @@ class VrtParser:
                                         file,
                                         lineno,
                                         'End of nested region %s. Nested regions are skipped.',
-                                        span_name
+                                        span_name,
                                     )
-                                    continue  #
+                                    continue
 
                                 extracted_attributes = {
                                     key: attributes.get(key, VrtParser.NO_VALUE)
