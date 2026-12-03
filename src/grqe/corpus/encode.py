@@ -108,7 +108,13 @@ def encode_corpus(
             collector.column_data[column]
         )
 
-    for span, span_annotations in spans.items():
+    for span, span_annotations in list(spans.items()):
+        if len(collector.span_beginnings[span]) == 0:
+            # Only empty instances of span present in source files which are skipped when encoding.
+            # We can therefore ignore this span and remove it from further processing.
+            del spans[span]
+            continue
+
         span_dir = corpus.spans.span(span)
 
         span_dir.persist_ranges(collector.span_beginnings[span], collector.span_ends[span])
