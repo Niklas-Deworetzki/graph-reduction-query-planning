@@ -110,6 +110,15 @@ class VrtParser:
 
                                 open_spans.pop()
                                 start, attributes = open_span_data.pop()
+                                if start == token_count:
+                                    self._report_inconsistency(
+                                        file,
+                                        lineno,
+                                        'Empty region %s. Empty regions are skipped.',
+                                        span_name,
+                                    )
+                                    continue  # Empty regions have no representable token range.
+
                                 if span_name in open_spans:
                                     self._report_inconsistency(
                                         file,
