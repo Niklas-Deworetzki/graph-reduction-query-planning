@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -49,20 +50,24 @@ class CachedAnnotationsWriter:
         self.base.values[offset] = encoded_value
 
 
+@dataclass
+class MutableInt:
+    value: int = 0
+
 class AnnotationEncoder:
     column_data: dict[str, CachedAnnotationsWriter]
     span_data: dict[str, dict[str, CachedAnnotationsWriter]]
-    span_beginnings: dict[str, BitMap]
+    span_count: dict[str, MutableInt]
 
     def __init__(self, corpus: CorpusDir, columns: list[str], spans: dict[str, set[str]]):
         self.column_data = {column: CachedAnnotationsWriter(corpus.tokens.annotation(column)) for column in columns}
 
         self.span_data = {}
-        self.span_beginnings = {}
+        self.span_count = {}
         for span, keys in spans.items():
             span_dir = corpus.spans.span(span)
             self.span_data[span] = {key: CachedAnnotationsWriter(span_dir.annotation(key)) for key in keys}
-            self.span_beginnings[span] = span_dir.beginnings
+            self.span_count[span] = MutableInt()
 
         for annotation_dir in self.column_data.values():
             annotation_dir.base.prepare_write_values()
@@ -76,11 +81,12 @@ class AnnotationEncoder:
             annotations_dir.write_value(position, attributes[key])
 
     def on_span(self, span: str, begin: int, end: int, attributes: dict[str, bytes]):
-        rank = self.span_beginnings[span].rank(begin) - 1
+        count = self.span_count[span]
 
         for key, annotations_dir in self.span_data[span].items():
-            annotations_dir.write_value(rank, attributes[key])
+            annotations_dir.write_value(count.value, attributes[key])
 
+        count.value += 1
 
 def encode_corpus(
         corpus: CorpusDir,
